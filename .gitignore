@@ -20,6 +20,9 @@ experiments/stream-validation/qbit-config/
 # downloads/ holds partial torrent data; large and user-specific.
 experiments/stream-validation/downloads/
 
+# Local start.sh runtime state (logs, PID files, cached cloudflared/password)
+.magneto-run/
+
 # Tooling caches
 .pytest_cache/
 .mypy_cache/

@@ -70,14 +70,28 @@ class TorrentManager:
             # the persistent qbit-config). Adopt it under this task's tag so
             # wait_for_hash can still find it -- otherwise the tag lookup times
             # out against a torrent tagged for an earlier task.
-            infohash = self._infohash(task.magnet)
-            if not infohash:
+            hashes = self._magnet_hashes(task.magnet)
+            if not hashes:
                 raise RuntimeError(
                     "qBittorrent reported the magnet as already present "
                     "but its infohash could not be parsed"
                 ) from exc
+            existing = self._find_torrent_by_hashes(
+                self._get("/api/v2/torrents/info"), hashes
+            )
+            if existing is None:
+                raise RuntimeError(
+                    "qBittorrent reported the magnet as already present "
+                    "but no existing torrent matched its infohash"
+                )
+            # Use qBittorrent's own `hash` field: a hybrid magnet can be
+            # restored under its v2 hash, while the magnet's btih is v1.
+            # setTags with the wrong hash silently does nothing (204), and
+            # the tag lookup then times out with no torrent_hash on the task.
             self._post(
-                "/api/v2/torrents/setTags", hashes=infohash, tags=task.id
+                "/api/v2/torrents/setTags",
+                hashes=existing["hash"],
+                tags=task.id,
             )
             return
 
@@ -109,6 +123,43 @@ class TorrentManager:
             except (ValueError, binascii.Error):
                 return None
         return digest.lower() if len(digest) == 40 else None
+
+    @staticmethod
+    def _magnet_hashes(magnet: str) -> set[str]:
+        """Every infohash a magnet carries: btih v1 (hex/base32) and btmh v2."""
+        hashes: set[str] = set()
+        v1 = TorrentManager._infohash(magnet)
+        if v1:
+            hashes.add(v1)
+        for match in re.finditer(r"urn:btmh:(?:1220)?([0-9a-fA-F]{64})", magnet):
+            hashes.add(match.group(1).lower())
+        return hashes
+
+    @staticmethod
+    def _find_torrent_by_hashes(torrents: list[dict], hashes: set[str]):
+        """Find a torrent row matching any hash from the magnet.
+
+        qBittorrent 5 exposes ``infohash_v1``/``infohash_v2`` alongside
+        ``hash``. On a hybrid torrent ``hash`` can be a 40-char prefix of the
+        v2 hash, so compare both the full values and that prefix.
+        """
+        for torrent in torrents:
+            candidates = {
+                str(torrent.get(field, "")).lower()
+                for field in ("hash", "infohash_v1", "infohash_v2")
+            }
+            candidates.discard("")
+            for digest in hashes:
+                if digest in candidates:
+                    return torrent
+                if len(digest) == 64 and digest[:40] in candidates:
+                    return torrent
+                if len(digest) == 40 and any(
+                    len(candidate) == 64 and candidate.startswith(digest)
+                    for candidate in candidates
+                ):
+                    return torrent
+        return None
 
     def wait_for_hash(self, task: Task, timeout: int = 60) -> None:
         """Block until the torrent exists *and* its metadata has arrived.
